@@ -200,11 +200,9 @@
     $("origin").textContent = location.origin + " (" + location.protocol + ")";
     if (location.protocol === "file:" || location.origin === "null") $("originWarn").style.display = "";
 
-    const WRAPPER_SOURCES = [
-      { ffmpeg: "./vendor/ffmpeg.js", label: "local ./vendor" },
-      { ffmpeg: "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js", label: "jsDelivr" },
-      { ffmpeg: "https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js", label: "unpkg" },
-    ];
+    // Keep the matching FFmpeg wrapper and worker on the app’s origin.
+    const WRAPPER_URL = "./vendor/ffmpeg.js";
+    const WRAPPER_LABEL = "local ./vendor";
 
     const CORE_SOURCES = [
       // local core is fine to include, but local wasm is usually missing (GitHub size limit)
@@ -255,6 +253,7 @@
     let chosenCore = null;
 
     function resetFFmpeg(){
+      ffmpeg?.terminate();
       ffmpeg = null;
       loaded = false;
       chosenWrapper = null;
@@ -267,72 +266,61 @@
     }
     $("resetBtn").addEventListener("click", resetFFmpeg);
 
-    async function loadWithTimeout(promise, ms){
-      const timeoutPromise = new Promise((_, rej) => setTimeout(() => rej(new Error("ffmpeg.load() timed out after " + Math.round(ms/1000) + "s")), ms));
-      return Promise.race([promise, timeoutPromise]);
+    async function coreBlob(url, type, signal){
+      const response = await fetch(url, { signal, credentials: "omit" });
+      if (!response.ok) throw new Error("Core download failed (HTTP " + response.status + ").");
+      return URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
     }
 
     async function ensureLoaded(){
       if (loaded) return;
+      const timeoutMs = Math.max(15000, (Number($("timeoutSec").value) || 120) * 1000);
+      statusEl.textContent = "Loading wrapper…";
+      if (!window.FFmpegWASM?.FFmpeg) await loadScript(WRAPPER_URL);
+      if (!window.FFmpegWASM?.FFmpeg) throw new Error("FFmpeg wrapper unavailable.");
 
-      const timeoutMs = Math.max(15000, (parseInt($("timeoutSec").value || "120", 10) * 1000));
-
-      // Build a retry matrix:
-      // - Wrapper: local -> jsDelivr -> unpkg
-      // - Core/WASM: jsDelivr -> unpkg (skip local by default unless it probes OK)
-      const coreOrder = [];
-      // If local core+wasm exists, include it first
-      const localCore = CORE_SOURCES[0];
-      const localProbes = await Promise.all([probe(localCore.core), probe(localCore.wasm)]);
-      if (localProbes[0].ok && localProbes[1].ok) coreOrder.push(localCore);
-      coreOrder.push(CORE_SOURCES[1], CORE_SOURCES[2]);
-
-      for (const w of WRAPPER_SOURCES){
-        // Load wrapper fresh in its own attempt by busting cache key via querystring
-        const ffUrl = w.ffmpeg + (w.ffmpeg.includes("?") ? "&" : "?") + "v=" + Date.now();
-        statusEl.textContent = "Loading wrapper: " + w.label;
+      const local = CORE_SOURCES[0];
+      const localProbes = await Promise.all([probe(local.core), probe(local.wasm)]);
+      const sources = localProbes.every(result => result.ok) ? CORE_SOURCES : CORE_SOURCES.slice(1);
+      for (const source of sources){
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let coreURL, wasmURL;
+        const engine = new window.FFmpegWASM.FFmpeg();
         try{
-          await loadScript(ffUrl);
-          if (!window.FFmpegWASM?.FFmpeg) throw new Error("FFmpeg globals missing after " + w.label);
-        } catch (e){
-          console.warn("Wrapper failed:", w.label, e.message || e);
-          continue;
-        }
-
-        for (const c of coreOrder){
-          try{
-            statusEl.textContent = `Loading core: ${c.label} (timeout ${Math.round(timeoutMs/1000)}s)…`;
-            $("wrapSrc").textContent = w.label;
-            $("coreSrc").textContent = c.label;
-
-            const FF = window.FFmpegWASM.FFmpeg;
-            ffmpeg = new FF();
-
-            log("Attempt wrapper=" + w.label + " core=" + c.label);
-            log("coreURL: " + c.core);
-            log("wasmURL: " + c.wasm);
-
-            await loadWithTimeout(ffmpeg.load({ coreURL: c.core, wasmURL: c.wasm }), timeoutMs);
-
-            ffmpeg.on("log", ({ message }) => log(message));
-            ffmpeg.on("progress", ({ ratio }) => { progEl.value = Math.max(0, Math.min(1, ratio || 0)); });
-
-            loaded = true;
-            chosenWrapper = w;
-            chosenCore = c;
-            $("loaded").textContent = "yes";
-            statusEl.textContent = "Ready.";
-            console.log("Loaded successfully with:", w.label, c.label);
-            return;
-          } catch (e){
-            console.warn("Load attempt failed:", w.label, c.label, e.message || e);
-            log("Load failed: " + w.label + " + " + c.label + " => " + (e.message || e));
-            // try next combination
+          statusEl.textContent = "Loading core from " + source.label + "…";
+          $("wrapSrc").textContent = WRAPPER_LABEL;
+          $("coreSrc").textContent = source.label;
+          if (source === local){
+            coreURL = new URL(source.core, location.href).href;
+            wasmURL = new URL(source.wasm, location.href).href;
+          } else {
+            coreURL = await coreBlob(source.core, "text/javascript", controller.signal);
+            wasmURL = await coreBlob(source.wasm, "application/wasm", controller.signal);
           }
+          if (controller.signal.aborted) throw new Error("FFmpeg load timed out.");
+          const timedOut = new Promise((_, reject) => {
+            controller.signal.addEventListener("abort", () => reject(new Error("FFmpeg load timed out.")), { once: true });
+          });
+          await Promise.race([engine.load({coreURL, wasmURL}), timedOut]);
+          engine.on("log", ({message}) => log(message));
+          engine.on("progress", ({ratio}) => { progEl.value = Math.max(0, Math.min(1, ratio || 0)); });
+          ffmpeg = engine;
+          loaded = true;
+          chosenWrapper = WRAPPER_LABEL;
+          chosenCore = source;
+          $("loaded").textContent = "yes";
+          statusEl.textContent = "Ready.";
+          return;
+        } catch (error){
+          log("Core load failed from " + source.label + ". " + (error.message || error));
+        } finally {
+          clearTimeout(timer);
+          if (ffmpeg !== engine) engine.terminate();
+          for (const url of [coreURL, wasmURL]) if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
         }
       }
-
-      throw new Error("All wrapper/core combinations failed. See console + network checks.");
+      throw new Error("FFmpeg core could not be loaded. See network checks.");
     }
 
     async function fileToU8(file){
@@ -340,14 +328,13 @@
       return new Uint8Array(ab);
     }
 
-    function parseTime(t){
-      if (!t) return null;
-      const s = String(t).trim();
-      if (!s) return null;
-      if (/^\\d+(\\.\\d+)?$/.test(s)) return s;
-      if (/^\\d{1,2}:\\d{2}:\\d{2}(\\.\\d+)?$/.test(s)) return s;
-      if (/^\\d{1,2}:\\d{2}(\\.\\d+)?$/.test(s)) return "00:" + s;
-      throw new Error("Bad time format: " + s);
+    function parseTime(input){
+      const value = String(input || "").trim();
+      if (!value) return null;
+      if (/^\d+(?:\.\d+)?$/.test(value)) return value;
+      if (/^\d{1,3}:[0-5]\d:[0-5]\d(?:\.\d+)?$/.test(value)) return value;
+      if (/^\d{1,2}:[0-5]\d(?:\.\d+)?$/.test(value)) return "00:" + value;
+      throw new Error("Bad time format: " + value);
     }
 
     function buildScaleFilter(w,h,mode){
@@ -621,7 +608,12 @@ const ids=['outKind','resPreset','w','h','scaleMode','crf','preset','tStart','tE
 const field=id=>document.getElementById(id);
 const selectKeys=['outKind','resPreset','scaleMode','preset'];
 function read(){return Object.fromEntries(ids.map(id=>[id,field(id).value]));}
-function seconds(v){if(v==='')return null;if(/^\d+(?:\.\d+)?$/.test(v))return Number(v);if(!/^\d{1,3}:[0-5]\d:[0-5]\d(?:\.\d+)?$/.test(v))return NaN;return v.split(':').reduce((n,p)=>n*60+Number(p),0);}
+function seconds(value){
+ try{
+  const t=parseTime(value);
+  return t===null?null:t.split(':').reduce((total,part)=>total*60+Number(part),0);
+ }catch(_){return NaN;}
+}
 function validate(value,current,choices){
  if(!value||typeof value.summary!=='string'||!value.settings||typeof value.settings!=='object'||Array.isArray(value.settings))return null;
  const settings=value.settings;
@@ -645,7 +637,7 @@ function apply(plan){
 }
 window.MediaAI=Object.freeze({validate});
 field('mediaAiBtn').addEventListener('click',()=>window.PersonalAI.open({
- title:'Describe your video conversion',task:'media',
+ title:'Describe your media conversion',task:'media',
  note:'Describe the output you want. Only the instruction and current conversion settings are sent. No video, audio, filenames or file contents are sent. AI never starts conversion.',
  placeholder:'Make an MP4 at 720p, trim from 5 to 20 seconds, and compress it substantially.',
  context:()=>JSON.stringify({current:read(),options:choices()}),
